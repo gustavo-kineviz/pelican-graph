@@ -8,19 +8,37 @@
 <style>
   html,body{margin:0;height:100%;background:#1C1D20;overflow:hidden;font-family:system-ui,sans-serif}
   #g{width:100%;height:100vh}   /* absolute + inset:0 host renders blank in 0.11.1 */
-  #hud{position:fixed;left:16px;top:12px;color:#c9ced8;font-size:13px;line-height:1.5;pointer-events:none;z-index:5}
-  #hud b{color:#f2f4f8;font-size:15px;font-weight:600}
-  #hud a{color:#ffb000;pointer-events:auto}
-  #fps{color:#7d8594}
+  #hud{position:fixed;left:16px;top:16px;z-index:5;max-width:340px;padding:14px 16px 12px;border-radius:12px;
+    background:rgba(22,18,34,.78);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+    border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 28px rgba(0,0,0,.45);color:#c9ced8;font-size:12px;line-height:1.45}
+  #hud b{display:block;color:#f2f4f8;font-size:16px;font-weight:600;margin-bottom:2px}
+  #hud a{color:#ffb000}
+  #hud .meta{color:#9aa1ae}
+  #btns{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:12px 0 8px}
+  #btns button{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-radius:8px;cursor:pointer;
+    font:600 13px system-ui,sans-serif;color:#1c1220;background:#ffc24a;border:0;box-shadow:0 2px 0 #a8681a;transition:transform .06s,filter .15s}
+  #btns button:hover{filter:brightness(1.1)}
+  #btns button:active{transform:translateY(2px);box-shadow:none}
+  #btns button.on{background:#7fb6ea;box-shadow:0 2px 0 #3a6a9a}
+  #btns kbd{font:500 10px ui-monospace,monospace;padding:1px 5px;border-radius:4px;background:rgba(28,18,32,.18)}
+  #hud .tips{color:#9aa1ae;font-size:11px}
+  #fps{color:#7d8594;font-size:11px}
 </style>
 </head>
 <body>
 <div id="g"></div>
 <div id="hud">
-  <b>pelican.ride, as a graph</b><br>
-  <span id="count"></span> · every point is a node · positions, depth order and light recomputed each frame<br>
-  Abstract piece, not a data view · homage to the <a href="https://chetaslua.github.io/pelican-ride/" target="_blank" rel="noopener">ASCII original</a> by chetaslua<br>
-  drag: orbit · mouse: it looks · space: hop · w: wave · b: bell · f or click sky: fish · click pelican: squawk · p: pause<br>
+  <b>pelican.ride, as a graph</b>
+  <div class="meta"><span id="count"></span> · every point is a node · homage to the <a href="https://chetaslua.github.io/pelican-ride/" target="_blank" rel="noopener">ASCII original</a> by chetaslua</div>
+  <div id="btns">
+    <button data-act="hop">Hop <kbd>space</kbd></button>
+    <button data-act="wave">Wave <kbd>W</kbd></button>
+    <button data-act="bell">Bell <kbd>B</kbd></button>
+    <button data-act="fish">Fish <kbd>F</kbd></button>
+    <button data-act="squawk">Squawk</button>
+    <button data-act="pause" id="pauseBtn">Pause <kbd>P</kbd></button>
+  </div>
+  <div class="tips">drag to orbit · the pelican follows your mouse · click it, the bell or the sky too</div>
   <span id="fps"></span>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/@kineviz/gl@0.11.1/dist/kineviz-gl.umd.js"></script>
@@ -623,7 +641,15 @@ addEventListener("keydown", e => {
   const k = e.key.toLowerCase();
   if (e.code === "Space") { e.preventDefault(); act.hop(); }
   else if (k === "w") act.wave(); else if (k === "b") act.bell(); else if (k === "f") act.fish();
-  else if (k === "p") { paused = !paused; if (paused) pauseAt = performance.now(); else tOff += performance.now() - pauseAt; }
+  else if (k === "p") togglePause();
+});
+function togglePause() {
+  paused = !paused; if (paused) pauseAt = performance.now(); else tOff += performance.now() - pauseAt;
+  const b = document.getElementById("pauseBtn"); b.classList.toggle("on", paused); b.firstChild.nodeValue = paused ? "Play " : "Pause ";
+}
+document.querySelectorAll("#btns button").forEach(b => {
+  b.addEventListener("mousedown", e => e.preventDefault());   // keep focus off the button so space stays "hop"
+  b.addEventListener("click", () => { const a = b.dataset.act; a === "pause" ? togglePause() : act[a](); });
 });
 addEventListener("pointermove", e => { EV.move = S.t; EV.mx = e.clientX / innerWidth * 2 - 1; EV.my = e.clientY / innerHeight * 2 - 1; });
 const idIndex = new Map(ids.map((id, k) => [id, k]));
@@ -645,6 +671,10 @@ KinevizGL.mount(document.getElementById("g"), {
     booted = true; api = a; window.api = a;
     gc = api.camera.interaction?.graphControl || null;
     api.style.setEdgeArrowVisible?.(false);
+    // node ids are reassigned to depth-sorted slots every frame, so a hover halo on one id jumps all over the scene: turn it off
+    if (api.hover?.hoverHandler) api.hover.hoverHandler.enabled = false;
+    api.emphasis?.setEmphasisGlowEnabled?.(false); api.emphasis?.setEmphasisHaloStrength?.(0);
+    api.store.setHoveredNode?.(null);
     evalAll();
     setTimeout(() => {
       const rigIds = []; for (let k = 0; k < n; k++) if (order[k] < RIG_END) rigIds.push(ids[k]);
