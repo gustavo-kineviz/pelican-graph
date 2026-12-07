@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pelican.ride, as a graph</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@kineviz/gl@0.11.1/dist/kineviz-gl.css">
+<style>
+  html,body{margin:0;height:100%;background:#1C1D20;overflow:hidden;font-family:system-ui,sans-serif}
+  #g{width:100%;height:100vh}   /* absolute + inset:0 host renders blank in 0.11.1 */
+  #hud{position:fixed;left:16px;top:12px;color:#c9ced8;font-size:13px;line-height:1.5;pointer-events:none;z-index:5}
+  #hud b{color:#f2f4f8;font-size:15px;font-weight:600}
+  #hud a{color:#ffb000;pointer-events:auto}
+  #fps{color:#7d8594}
+</style>
+</head>
+<body>
+<div id="g"></div>
+<div id="hud">
+  <b>pelican.ride, as a graph</b><br>
+  <span id="count"></span> · every point is a node · positions, depth order and light recomputed each frame<br>
+  Abstract piece, not a data view · homage to the <a href="https://chetaslua.github.io/pelican-ride/" target="_blank" rel="noopener">ASCII original</a> by chetaslua<br>
+  drag: orbit · mouse: it looks · space: hop · w: wave · b: bell · f or click sky: fish · click pelican: squawk · p: pause<br>
+  <span id="fps"></span>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@kineviz/gl@0.11.1/dist/kineviz-gl.umd.js"></script>
+<script>
+"use strict";
+/* Phase 1: real volumes. Every surface is a shell of nodes; each node carries a position and a
+   shade (Lambert against a fixed sun), quantised to 6 steps per material like the original. Node
+   shape is part of the texture: feathers are diamonds, toes triangles, pedals and road tiles rects.
+   Per frame: positions via api.layout._writePositionsNoUndo, colours only for nodes whose step changed. */
+const TAU = Math.PI * 2, {sin, cos, atan2, acos, hypot, min, max, sqrt, PI} = Math;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const hash = n => { n |= 0; n = Math.imul(n ^ (n >>> 16), 0x45d9f3b); n = Math.imul(n ^ (n >>> 16), 0x45d9f3b); n ^= n >>> 16; return (n >>> 0) / 4294967295; };
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = a => { const l = hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const rotZ = (p, a) => [p[0] * cos(a) - p[1] * sin(a), p[0] * sin(a) + p[1] * cos(a), p[2]];
+const cubic = (a, b, c, d, t) => lerp(lerp(lerp(a, b, t), lerp(b, c, t), t), lerp(lerp(b, c, t), lerp(c, d, t), t), t);
+
+/* ---------- light + materials (6 shades each, dark -> light) ---------- */
+const SUN = norm([-0.3, 0.62, -0.75]), FILL = norm([0.35, 0.55, 0.75]);   // low sun behind the rider, cool fill from the camera side
+const ramp = (a, b) => { const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); const A = p(a), B = p(b);
+  return [0, 1, 2, 3, 4, 5].map(i => "#" + A.map((c, k) => Math.round(c + (B[k] - c) * i / 5).toString(16).padStart(2, "0")).join("")); };
+const MAT = {
+  plume: ramp("#4b525e", "#f6f7f9"), prim: ramp("#121316", "#4a4d55"), beak: ramp("#7a4206", "#ffc24a"),
+  pouch: ramp("#7a4a2a", "#ffcf9a"), foot: ramp("#6e3a08", "#ff9e3a"), eye: ramp("#050506", "#101014"),
+  frame: ramp("#17324f", "#7fb6ea"), tyre: ramp("#0c0d0f", "#3e4149"), metal: ramp("#4a4f58", "#e8ecf2"),
+  leather: ramp("#2e1c10", "#a8683a"), road: ramp("#1c1d22", "#5a5650"), line: ramp("#6c6a5a", "#d8d2a8"),
+  shadow: ramp("#222027", "#222027"), brass: ramp("#5a4210", "#ffe28a"), fish: ramp("#26384a", "#d8ecf8"),
+  wingA: ramp("#1a0c04", "#3a2414"), wingB: ramp("#8a3c06", "#ffa64d"), grass: ramp("#0f1a0c", "#5a8a34"), wood: ramp("#24160c", "#a87448"),
+  scarf: ramp("#4a0a12", "#ff4a5a"), bush: ramp("#0c180b", "#4a7a2e"), grip: ramp("#121316", "#3a3d44"),
+};
+const lambert = n => clamp(0.14 + 0.62 * max(0, dot(n, SUN)) + 0.42 * max(0, dot(n, FILL)) + (n[1] < 0 ? n[1] * 0.08 : 0), 0, 1);
+const tubeShade = t => clamp(0.22 + 0.45 * sqrt(max(0, 1 - dot(t, SUN) ** 2)) + 0.3 * sqrt(max(0, 1 - dot(t, FILL) ** 2)), 0, 1);
+
+/* ---------- node registry ---------- */
+const nodes = [], edges = [], fns = [], mats = [], sizes = [], shapeKey = [], layers = [], kinds = [];
+// draw layers (no depth test, so flat things must never cover upright ones): sky, land, road/grass, shadow/dust, everything else
+const LAYER = { sky: 0, sun: 0, sunhalo: 0, mtn: 0, cloud: 0, bird: 0, land: 1, road: 2, grass: 2, shd: 3, dust: 3 };
+let eid = 0;
+const SIZE_K = 0.72;
+function N(prefix, mat, size, fn, shape = "circle", aspect) {
+  // nodes are anonymous carriers: each frame the slots are depth-sorted and handed to ids back to front
+  const id = "n" + nodes.length;
+  nodes.push({ id, category: "pt", properties: {} }); fns.push(fn); mats.push(mat); layers.push(LAYER[prefix] ?? 4); kinds.push(prefix);
+  sizes.push(size * SIZE_K); shapeKey.push(shape + "|" + (aspect || ""));
+  return id;
+}
+const E = (a, b, rel) => edges.push({ id: "e" + (eid++), source: a, target: b, relationship: rel, properties: {} });
+
+/* ---------- per-frame state ---------- */
+const R = 0.6, GROUND = -R - 0.012, LEAN_K = 9;
+const S = { t: 0, spin: 0, crank: 0, bob: 0, road: 0, sway: 0, pouch: 0, zb: 0, head: 0, lean: 0,
+  yaw: 0, pitch: 0, gape: 0, hop: 0, wave: 0, fishBulge: 0 };
+const EV = { move: -99, mx: 0, my: 0, hop: -99, wave: -99, bell: -99, squawk: -99, fish: -99, glance: 9 };
+function step(t) {
+  S.t = t; S.spin = t * 3.0; S.road = S.spin * R; S.crank = -S.spin * 0.55;
+  S.bob = 0.022 * sin(S.crank * 2); S.sway = 0.035 * sin(t * 0.9);
+  S.pouch = 0.06 * sin(t * 5.2) * (0.6 + 0.4 * sin(t * 0.7));
+  S.zb = zc(S.road); S.head = Math.atan(zcD(S.road));
+  S.lean = clamp(LEAN_K * zcDD(S.road) / (1 + zcD(S.road) ** 2) ** 1.5, -0.24, 0.24);
+}
+
+/* ---------- shell helpers ---------- */
+// Fibonacci points on an ellipsoid; `frame()` returns {o, a} (origin, z-rotation) evaluated per frame
+function ellipsoid(prefix, mat, n, rad, frame, size, filter = () => true, shape = "circle", offset = 0) {
+  const ga = PI * (3 - sqrt(5));
+  for (let i = 0; i < n; i++) {
+    const y = 1 - (i + 0.5) / n * 2, r = sqrt(1 - y * y), th = i * ga;
+    const u = [cos(th) * r, y, sin(th) * r];
+    if (!filter(u)) continue;
+    const lp = [u[0] * (rad[0] + offset), u[1] * (rad[1] + offset), u[2] * (rad[2] + offset)];
+    const ln = norm([u[0] / rad[0], u[1] / rad[1], u[2] / rad[2]]);
+    N(prefix, mat, size, () => { const f = frame(); return [add(f.o, rotZ(lp, f.a)), lambert(rotZ(ln, f.a))]; }, shape);
+  }
+}
+// tube along path(u), ring of k nodes, radius(u)
+function tube(prefix, mat, stations, k, path, radius, size) {
+  for (let s = 0; s <= stations; s++) {
+    const u = s / stations;
+    for (let j = 0; j < k; j++) {
+      const ang = j / k * TAU + s * 0.4;
+      N(prefix, mat, size, () => {
+        const p = path(u), q = path(min(u + 0.01, 1)), pr = path(max(u - 0.01, 0));
+        const t = norm(sub(q, pr));
+        const ref = Math.abs(t[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+        const b1 = norm(cross(t, ref)), b2 = cross(t, b1);
+        const nrm = add(mul(b1, cos(ang)), mul(b2, sin(ang)));
+        return [add(p, mul(nrm, radius(u))), lambert(nrm)];
+      });
+    }
+  }
+}
+// thin rod: a line of overlapping discs, shaded as a cylinder
+function rod(prefix, mat, a, b, size, spacing = 0.03) {
+  const n = max(2, Math.ceil(hypot(...sub(b(), a())) / spacing));
+  for (let i = 0; i <= n; i++) N(prefix, mat, size, () => { const A = a(), B = b(); return [lerp(A, B, i / n), tubeShade(norm(sub(B, A)))]; });
+}
+const K = p => () => p;
+
+/* ================= BIKE ================= */
+const REAR = [-1, 0, 0], FRONT = [1, 0, 0], BB = [-0.08, 0, 0];
+const SEAT = [-0.36, 0.74, 0], HTOP = [0.72, 0.8, 0], HBOT = [0.8, 0.55, 0], STEM = [0.66, 0.98, 0];
+for (const [name, c] of [["r", REAR], ["f", FRONT]]) {
+  // tyre: torus, ring of 7 around the tube, 56 around the wheel
+  const M = 56, k = 7, rt = 0.042;
+  for (let i = 0; i < M; i++) for (let j = 0; j < k; j++) {
+    const a0 = i / M * TAU, b = j / k * TAU;
+    N(name + "ty", "tyre", 2.0, () => {
+      const a = a0 - S.spin, radial = [cos(a), sin(a), 0];
+      const nrm = add(mul(radial, cos(b)), [0, 0, sin(b)]);
+      return [add(c, add(mul(radial, R - rt + rt * cos(b)), [0, 0, rt * sin(b)])), lambert(nrm)];
+    });
+  }
+  // rim: a metal band just inside the tyre
+  const rim = [];
+  for (let i = 0; i < 64; i++) rim.push(N(name + "rim", "metal", 1.3, () => { const a = i / 64 * TAU - S.spin;
+    return [add(c, [cos(a) * (R - 0.085), sin(a) * (R - 0.085), 0]), lambert(norm([cos(a), sin(a), 0.6]))]; }));
+  // hub flanges; spokes laced from both flanges (real 3D dish)
+  const fl = [];
+  for (const z of [-0.055, 0.055]) for (let i = 0; i < 8; i++)
+    fl.push(N(name + "hub", "metal", 1.1, () => { const a = i / 8 * TAU - S.spin; return [add(c, [cos(a) * 0.035, sin(a) * 0.035, z]), lambert(norm([cos(a), sin(a), z * 6]))]; }));
+  rod(name + "axle", "metal", K(add(c, [0, 0, -0.07])), K(add(c, [0, 0, 0.07])), 2.2, 0.02);
+  for (let i = 0; i < 16; i++) {
+    const zf = (i % 2 ? 0.055 : -0.055), a0 = (i >> 1) / 8 * TAU, a1 = i * 4 / 64 * TAU;
+    rod(name + "spoke", "metal", () => add(c, [cos(a0 - S.spin) * 0.035, sin(a0 - S.spin) * 0.035, zf]),
+      () => add(c, [cos(a1 - S.spin) * (R - 0.085), sin(a1 - S.spin) * (R - 0.085), 0]), 0.55, 0.035);
+  }
+  N(name + "valve", "metal", 1.4, () => { const a = -S.spin + 0.3; return [add(c, [cos(a) * (R - 0.12), sin(a) * (R - 0.12), 0]), 0.9]; }, "rect");
+}
+// frame tubes (doubled stays and fork legs give it width)
+const ZS = 0.055;
+const tubes = [
+  [BB, SEAT, 0], [SEAT, HTOP, 0], [BB, HBOT, 0], [HTOP, HBOT, 0], [HTOP, STEM, 0],
+  [add(BB, [0, 0, ZS]), add(REAR, [0, 0, ZS]), 1], [add(BB, [0, 0, -ZS]), add(REAR, [0, 0, -ZS]), 1],
+  [add(SEAT, [0, 0, 0.02]), add(REAR, [0, 0, ZS]), 1], [add(SEAT, [0, 0, -0.02]), add(REAR, [0, 0, -ZS]), 1],
+  [add(HBOT, [0, 0, 0.03]), add(FRONT, [0, 0, ZS]), 1], [add(HBOT, [0, 0, -0.03]), add(FRONT, [0, 0, -ZS]), 1],
+];
+for (const [a, b, thin] of tubes) rod("tube", "frame", K(a), K(b), thin ? 2.2 : 3.2, thin ? 0.035 : 0.03);
+rod("post", "metal", K(SEAT), K([-0.4, 0.84, 0]), 2.2);
+rod("bar", "metal", K([0.6, 1.0, -0.24]), K([0.6, 1.0, 0.24]), 2.4, 0.025);
+rod("stem2", "metal", K(STEM), K([0.6, 1.0, 0]), 2.4);
+for (const z of [-1, 1]) rod("grip", "grip", K([0.6, 1.0, z * 0.18]), K([0.6, 1.0, z * 0.26]), 3.4, 0.02);
+ellipsoid("sad", "leather", 70, [0.15, 0.035, 0.075], () => ({ o: [-0.42, 0.87, 0], a: 0.05 }), 2.6);
+// chainring (drive side) with teeth, rear cog, cranks, pedals
+const CZ = 0.085;
+for (let i = 0; i < 30; i++) N("ring", "metal", 1.5, () => { const a = i / 30 * TAU + S.crank; return [add(BB, [cos(a) * 0.13, sin(a) * 0.13, CZ]), lambert(norm([cos(a), sin(a), 1]))]; }, i % 2 ? "triangle" : "circle");
+for (let i = 0; i < 14; i++) N("cog", "metal", 1.3, () => { const a = i / 14 * TAU - S.spin; return [add(REAR, [cos(a) * 0.065, sin(a) * 0.065, CZ]), 0.7]; });
+const pedalPos = side => { const a = S.crank + (side ? PI : 0); return [BB[0] + 0.25 * cos(a), BB[1] + 0.25 * sin(a), side ? -0.15 : 0.15]; };
+for (const side of [0, 1]) {
+  rod("crank", "metal", () => add(BB, [0, 0, side ? -0.1 : 0.1]), () => { const p = pedalPos(side); return [p[0], p[1], side ? -0.1 : 0.1]; }, 2.4, 0.025);
+  for (let j = -1; j <= 1; j++) N("pedal", "grip", 3.2, () => [add(pedalPos(side), [0, 0, j * 0.035]), 0.6], "rect", 2.2);
+}
+function chainPt(u) {
+  u = ((u % 1) + 1) % 1; const rb = 0.135, rr = 0.07, A = BB, B = REAR;
+  let p;
+  if (u < 0.38) p = lerp([A[0], A[1] + rb, 0], [B[0], B[1] + rr, 0], u / 0.38);
+  else if (u < 0.5) { const a = PI / 2 + (u - 0.38) / 0.12 * PI; p = [B[0] + rr * cos(a), B[1] + rr * sin(a), 0]; }
+  else if (u < 0.88) p = lerp([B[0], B[1] - rr, 0], [A[0], A[1] - rb, 0], (u - 0.5) / 0.38);
+  else { const a = -PI / 2 + (u - 0.88) / 0.12 * PI; p = [A[0] + rb * cos(a), A[1] + rb * sin(a), 0]; }
+  p[2] = CZ + 0.005; return p;
+}
+for (let k = 0; k < 64; k++) N("chain", "metal", 1.2, () => [chainPt(k / 64 - S.crank * 0.045), k % 2 ? 0.45 : 0.75], k % 2 ? "rect" : "circle", 1.6);
+
+/* ================= PELICAN ================= */
+const BODY = () => ({ o: [-0.2, 1.3 + S.bob, 0], a: -0.2 });
+const BR = [0.56, 0.31, 0.29];
+const bodyLocal = lp => { const f = BODY(); return add(f.o, rotZ(lp, f.a)); };
+ellipsoid("body", "plume", 620, BR, BODY, 4.2);
+// folded wings: coverts (white diamonds) over the flanks, black primaries towards the rear
+for (const side of [-1, 1]) {
+  ellipsoid("wing", "plume", 360, BR, BODY, 2.6, u => u[2] * side > 0.45 && u[1] > -0.35 && u[0] > -0.55, "diamond", 0.025);
+  ellipsoid("prim", "prim", 360, BR, BODY, 2.8, u => u[2] * side > 0.3 && u[0] < -0.55 && u[1] > -0.5, "diamond", 0.035);
+}
+// tail fan
+for (let i = 0; i < 9; i++) for (let j = 0; j < 3; j++) N("tail", "plume", 2.6, () => {
+  const a = (i - 4) * 0.12, r = 0.08 + j * 0.06, base = bodyLocal([-0.52, 0.04, 0]);
+  return [add(base, [-cos(a) * r, 0.02 * j, sin(a) * r * 1.4]), j === 2 ? 0.7 : 0.6];
+}, "diamond");
+// neck: S-curve tube, tapering
+const HEADC = () => [0.44 + S.sway, 2.06 + S.bob * 1.3, 0];
+const neckPath = u => { const a = bodyLocal([0.42, 0.12, 0]), h = HEADC();
+  return cubic(a, add(a, [0.42, 0.3, 0]), add(h, [-0.55, -0.28, 0]), add(h, [-0.05, -0.08, 0]), u); };
+tube("neck", "plume", 18, 9, neckPath, u => 0.095 - 0.035 * u, 3.2);
+// head group: built in head space, turned by yaw (look left/right) and pitch (look up/down)
+const rotYv = (p, a) => [p[0] * cos(a) + p[2] * sin(a), p[1], -p[0] * sin(a) + p[2] * cos(a)];
+const HP = lp => add(HEADC(), rotYv(rotZ(lp, S.pitch), S.yaw));
+const HN = nv => rotYv(rotZ(nv, S.pitch), S.yaw);
+// the upper mandible hinges up about the corner of the mouth (squawk, catching a fish)
+const HINGE = [0.1, -0.02, 0];
+const GAPE = lp => add(HINGE, rotZ(sub(lp, HINGE), S.gape));
+{
+  const ga = PI * (3 - sqrt(5)), M = 150;
+  for (let i = 0; i < M; i++) {
+    const y = 1 - (i + 0.5) / M * 2, r = sqrt(1 - y * y), th = i * ga, u = [cos(th) * r, y, sin(th) * r];
+    const lp = rotZ([u[0] * 0.17, u[1] * 0.14, u[2] * 0.13], 0.08), ln = rotZ(norm([u[0] / 0.17, u[1] / 0.14, u[2] / 0.13]), 0.08);
+    N("head", "plume", 3.2, () => [HP(lp), lambert(HN(ln))]);
+  }
+}
+for (const z of [-1, 1]) {
+  N("eye", "eye", 2.6, () => [HP([0.085, 0.035, z * 0.128]), 0]);
+  N("glint", "plume", 0.9, () => [HP([0.095, 0.045, z * 0.14]), 1]);
+}
+for (let i = 0; i < 6; i++) N("crest", "plume", 2.2, () => [HP([-0.16 - i * 0.025, 0.08 + i * 0.012 + 0.01 * sin(S.t * 3 + i), 0]), 0.75], "diamond");
+// bill: upper mandible as a flattened, tapering tube; tip hook
+const B0L = [0.13, 0, 0], TIPL = [0.98, -0.22, 0];
+const TIP = () => HP(GAPE(TIPL));
+for (let s = 0; s <= 20; s++) for (let j = 0; j < 8; j++) {
+  const u = s / 20, a = j / 8 * TAU;
+  N("bill", "beak", 2.2, () => { const w = 0.065 * (1 - u) + 0.015, h = 0.028 * (1 - u * 0.5);
+    const lp = add(lerp(B0L, TIPL, u), [0, sin(a) * h, cos(a) * w]);
+    return [HP(GAPE(lp)), lambert(HN(rotZ(norm([0.15, sin(a) * 2, cos(a)]), S.gape)))]; });
+}
+for (let i = 0; i < 4; i++) N("hook", "beak", 2.4, () => [HP(GAPE(add(TIPL, [0.02 + i * 0.01, -0.012 - i * 0.018, 0]))), 0.35]);
+// lower mandible + throat pouch: a U-shaped skin hanging between the two lower edges
+for (let s = 0; s <= 18; s++) for (let j = 0; j <= 10; j++) {
+  const u = s / 18, v = j / 10;
+  N("pouch", (j === 0 || j === 10) ? "beak" : "pouch", 2.6, () => {
+    const top = lerp([0.08, -0.1, 0], add(TIPL, [-0.04, -0.03, 0]), u);
+    const sag = (0.36 + S.pouch + S.fishBulge * sin(PI * clamp(u * 1.6 - 0.1, 0, 1))) * sin(PI * min(1, u * 1.25)) * (1 - u * 0.35);
+    const w = (0.07 * (1 - u) + 0.02) * (1 + S.fishBulge * 1.5 * sin(PI * u)), c = cos(v * PI);
+    const lp = add(top, [0, -sag * sin(v * PI) ** 1.4, c * w * (1 + 0.6 * sin(v * PI))]);
+    return [HP(lp), lambert(HN(norm([0.1, -sin(v * PI) * 0.6, c])))];
+  });
+}
+// legs: two-bone IK hip -> knee -> pedal, as tubes; webbed feet on the pedals
+const HIP = side => bodyLocal([-0.05, -0.2, side ? -0.15 : 0.15]);
+function knee(side) {
+  const h = HIP(side), f = pedalPos(side), L1 = 0.62, L2 = 0.6;
+  const dx = f[0] - h[0], dy = f[1] - h[1], d = min(hypot(dx, dy), L1 + L2 - 1e-3);
+  const a = acos(clamp((L1 * L1 + d * d - L2 * L2) / (2 * L1 * d), -1, 1)), th = atan2(dy, dx) + a;
+  return [h[0] + L1 * cos(th), h[1] + L1 * sin(th), (h[2] + f[2]) / 2 + (side ? -0.03 : 0.03)];
+}
+for (const side of [0, 1]) {
+  tube("thigh", "plume", 7, 7, u => lerp(HIP(side), knee(side), u), u => 0.07 - 0.03 * u, 2.6);
+  tube("shin", "foot", 10, 5, u => lerp(knee(side), add(pedalPos(side), [0, 0.03, 0]), u), () => 0.026, 1.8);
+  for (let toe = -1; toe <= 1; toe++) for (let k = 1; k <= 4; k++)
+    N("toe", "foot", 2.0, () => [add(pedalPos(side), [0.04 * k, 0.02 - 0.004 * k, toe * 0.02 * k]), 0.7], "triangle");
+  for (let k = 1; k <= 3; k++) for (const w of [-0.5, 0.5])
+    N("web", "foot", 2.4, () => [add(pedalPos(side), [0.04 * k, 0.018, w * 0.02 * k]), 0.55], "triangle");
+}
+// wings out to the grips: tapered tube with black primaries along the trailing edge
+for (const side of [-1, 1]) {
+  const sh = () => bodyLocal([0.25, 0.12, side * 0.27]);
+  const wv = () => side > 0 ? S.wave : 0;   // the near wing lets go of the grip to wave
+  const el = () => lerp([0.3, 1.2 + S.bob * 0.6, side * 0.36], [0.22, 1.52, side * 0.5], wv());
+  const gr = () => lerp([0.6, 1.02, side * 0.22], [0.42 + 0.1 * sin(S.t * 13), 1.95, side * 0.62], wv());
+  const path = u => u < 0.5 ? lerp(sh(), el(), u * 2) : lerp(el(), gr(), (u - 0.5) * 2);
+  tube("arm", "plume", 16, 7, path, u => 0.075 - 0.04 * u, 2.6);
+  for (let i = 0; i < 7; i++) N("armp", "prim", 2.8, () => { const p = path(0.55 + i * 0.06); return [add(p, [-0.03 - 0.012 * i, -0.06, side * 0.02]), 0.4]; }, "diamond");
+}
+const RIG_END = nodes.length;
+
+/* ================= LEAN ================= */
+// the rig rolls into the curve about the line where the tyres touch the road
+function leanWrap(from, to) {
+  for (let i = from; i < to; i++) {
+    const f = fns[i];
+    fns[i] = () => { const r = f(), p = r[0], y = p[1] - GROUND, c = cos(S.lean), s = sin(S.lean);
+      r[0] = [p[0], GROUND + y * c - p[2] * s + S.hop, y * s + p[2] * c]; return r; };
+  }
+}
+leanWrap(0, RIG_END);
+
+/* ================= WORLD ================= */
+// Road coordinates: X = distance along the road, d = lateral offset (+ = far verge), h = height.
+// The rig stays at the origin; the world is translated and turned so the road is tangent under it.
+const zc = X => 1.25 * sin(X * 0.085) + 0.6 * sin(X * 0.21 + 1.0);
+const zcD = X => 1.25 * 0.085 * cos(X * 0.085) + 0.6 * 0.21 * cos(X * 0.21 + 1.0);
+const zcDD = X => -1.25 * 0.085 ** 2 * sin(X * 0.085) - 0.6 * 0.21 ** 2 * sin(X * 0.21 + 1.0);
+function W(X, d, h) {
+  const t = norm([1, 0, zcD(X)]), px = X + d * -t[2] - S.road, pz = zc(X) + d * t[0] - S.zb;
+  const c = cos(S.head), s = sin(S.head);
+  return [px * c + pz * s, GROUND + h, -px * s + pz * c];
+}
+const wrapX = (x0, span, back) => S.road - back + ((((x0 - S.road + back) % span) + span) % span);
+const tileIdx = (X, DX) => Math.round(X / DX);
+
+// road surface: tiles fixed to the world (texture from the tile's own index), lamp pools brighten it
+const RSPAN = 10, RBACK = 3, RDX = 0.18, RDZ = 0.14, RW = 1.25, RNJ = Math.round(2 * RW / RDZ);
+const LAMP_EVERY = 4.6, LAMP_D = -2.05;   // camera sits on the +d side: lamps and fence on the far verge
+const lampPool = (X, d) => { const k = Math.round(X / LAMP_EVERY) * LAMP_EVERY, dx = X - k, dd = d + 1.0; return max(0, 1 - (dx * dx + dd * dd) / 0.9); };
+for (let i = 0; i < RSPAN / RDX; i++) for (let j = 0; j <= RNJ; j++) {
+  const d = -RW + j * RDZ, edge = j === 0 || j === RNJ, laneJ = Math.round(RNJ / 2);
+  N("road", "road", 1.7, () => {
+    const X = wrapX(i * RDX, RSPAN, RBACK), ti = tileIdx(X, RDX);
+    const dash = j === laneJ && ((ti % 6) + 6) % 6 < 3;
+    if (edge || dash) return [W(X, d, 0), 0.9, MAT.line[dash ? 4 : 5]];
+    return [W(X, d, 0), clamp(0.2 + 0.5 * hash(ti * 131 + j) + 0.6 * lampPool(X, d), 0, 1)];
+  }, "rect", 1.6);
+}
+// grass verges, coarser, with tufts near the road
+const GSPAN = 12, GBACK = 4, GDX = 0.32, GDZ = 0.3;
+for (const side of [-1, 1]) for (let i = 0; i < GSPAN / GDX; i++) for (let j = 0; j < 11; j++) {
+  const d = side * (RW + 0.18 + j * GDZ);
+  N("grass", "grass", 2.0, () => { const X = wrapX(i * GDX, GSPAN, GBACK), ti = tileIdx(X, GDX);
+    return [W(X, d, 0), clamp(0.2 + 0.3 * hash(ti * 977 + j * 31 + side) - j * 0.015 + 0.4 * lampPool(X, d), 0, 1)]; }, "rect", 1.3);
+}
+for (let k = 0; k < 220; k++) {
+  const side = k % 2 ? 1 : -1, d = side * (RW + 0.12 + hash(k * 7) * 1.4), h = 0.03 + hash(k * 13) * 0.06;
+  N("tuft", "grass", 1.6, () => { const X = wrapX(hash(k * 3) * GSPAN, GSPAN, GBACK);
+    return [W(X, d, h + 0.02 * sin(S.t * 2.3 + k)), 0.55 + 0.4 * hash(k)]; }, "triangle");
+}
+// fence on the far verge: posts and two rails
+const FSPAN = 10.8, FBACK = 3.5, FD = -1.72;
+for (let i = 0; i < FSPAN / 0.6; i++) for (let k = 0; k < 6; k++)
+  N("post", "wood", 2.2, () => [W(wrapX(i * 0.6, FSPAN, FBACK), FD, k * 0.09), 0.5 + 0.08 * k]);
+for (const h of [0.22, 0.4]) for (let i = 0; i < FSPAN / 0.06; i++)
+  N("rail", "wood", 1.6, () => [W(wrapX(i * 0.06, FSPAN, FBACK), FD + 0.02, h), h > 0.3 ? 0.75 : 0.55], "rect", 2);
+// street lamps on the far verge: pole, arm over the road, glowing head and halo
+const LSPAN = LAMP_EVERY * 3, LBACK = LAMP_EVERY;
+for (let L = 0; L < 3; L++) {
+  const X0 = () => wrapX(L * LAMP_EVERY, LSPAN, LBACK);
+  for (let k = 0; k < 26; k++) N("pole", "metal", 1.9, () => [W(X0(), LAMP_D, k * 0.07), 0.45]);
+  for (let k = 0; k < 10; k++) N("arm", "metal", 1.7, () => [W(X0(), LAMP_D + k * 0.09, 1.82 + 0.02 * sin(k / 9 * PI)), 0.5]);
+  for (let k = 0; k < 6; k++) N("lamp", "lamp", 2.4, () => [W(X0() + (k % 3 - 1) * 0.03, LAMP_D + 0.9, 1.78 - (k >> 1) * 0.02), 1, "#fff4c2"]);
+  for (let k = 0; k < 12; k++) N("halo", "lamp", 1.6, () => { const a = k / 12 * TAU;
+    return [add(W(X0(), LAMP_D + 0.9, 1.74), [cos(a) * 0.12, sin(a) * 0.1, 0]), 1, "#ffb347"]; }, "ring");
+}
+// bushes on the near verge
+const BSPAN = 9.6, BBACK = 3;
+for (let b = 0; b < 3; b++) {
+  const ga = PI * (3 - sqrt(5)), r0 = 0.28 + 0.12 * hash(b * 5);
+  for (let i = 0; i < 70; i++) {
+    const y = 1 - (i + 0.5) / 70 * 2; if (y < -0.2) continue;
+    const r = sqrt(1 - y * y), th = i * ga, u = [cos(th) * r, y, sin(th) * r];
+    N("bush", "bush", 3.0, () => { const X = wrapX(b * 3.2 + 1.1, BSPAN, BBACK), c = W(X, -2.4 - 0.4 * hash(b), 0);
+      const jig = 1 + 0.12 * hash(i * 17 + b);
+      return [add(c, [u[0] * r0 * jig, (u[1] + 0.2) * r0 * 0.8 * jig, u[2] * r0 * jig]), lambert(u)]; });
+  }
+}
+
+/* ================= SKY ================= */
+// fixed to the turning world (they rotate with the road heading), far enough not to slide past
+const skyDir = (az, el) => [cos(el) * cos(az), sin(el), cos(el) * sin(az)];
+const SUN_AZ = atan2(SUN[2], SUN[0]);
+const hexMix = (a, b, t) => { const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); const A = p(a), B = p(b);
+  return "#" + A.map((c, k) => Math.round(c + (B[k] - c) * clamp(t, 0, 1)).toString(16).padStart(2, "0")).join(""); };
+const SKY_R = 26;
+const rotH = p => { const c = cos(S.head), s = sin(S.head); return [p[0] * c + p[2] * s, p[1], -p[0] * s + p[2] * c]; };
+for (let r = 0; r < 9; r++) for (let a = 0; a < 56; a++) {
+  const el = -0.04 + r * 0.075, az = a / 56 * TAU;
+  const near = max(0, cos(az - SUN_AZ)) ** 3;
+  const col = r < 2 ? hexMix("#f08a4b", "#ffc27a", near) : r < 4 ? hexMix("#9a4a7a", "#f0905a", near * (1 - (r - 2) * 0.3))
+    : hexMix("#3b2a5e", "#6a3c6e", near * (1 - (r - 4) * 0.2) * 0.7);
+  N("sky", "sky", 150, () => [add(rotH(mul(skyDir(az, el), SKY_R)), [0, GROUND, 0]), 1, col]);
+}
+// sun: a low disc in the background with a halo
+const SUN_EL = 0.2;
+N("sun", "sky", 70, () => [add(rotH(mul(skyDir(SUN_AZ, SUN_EL), SKY_R * 0.96)), [0, GROUND, 0]), 1, "#fff0c0"]);
+for (let k = 0; k < 2; k++) N("sunhalo", "sky", 95 + k * 40, () => [add(rotH(mul(skyDir(SUN_AZ, SUN_EL), SKY_R * 0.97 + k * 0.1)), [0, GROUND, 0]), 1, k ? "#f7a25e" : "#ffd28a"]);
+// mountains: two ridgelines all round, the far one hazier; slow parallax from the ride
+const ridge = (az, layer) => 0.9 + 2.2 * (0.55 * (0.5 + 0.5 * sin(az * 5 + layer * 2)) + 0.3 * (0.5 + 0.5 * sin(az * 11.3 + 1 + layer)) + 0.15 * (0.5 + 0.5 * sin(az * 23.7 + layer * 4)));
+for (const [layer, rad, top, low] of [[0, 21, "#5a4a7a", "#3a3058"], [1, 16, "#2e2440", "#1d1828"]]) {
+  for (let a = 0; a < 170; a++) {
+    const az0 = a / 170 * TAU;
+    for (let k = 0; k < 6; k++) N("mtn", "sky", k === 5 ? (layer ? 40 : 46) : (layer ? 52 : 60), () => {
+      const az = az0 + S.road * (layer ? 0.004 : 0.002), h = ridge(az0, layer) * (k / 5);
+      const lit = max(0, cos(az0 - SUN_AZ)) * 0.5;
+      return [add(rotH([cos(az) * rad, h, sin(az) * rad]), [0, GROUND, 0]), 1, hexMix(low, k === 5 ? "#c98a8a" : top, k === 5 ? 0.35 + lit : k / 6)];
+    });
+  }
+}
+// far ground: rings of large discs from the verges out to the mountains, darker with distance
+for (let r = 0; r < 9; r++) for (let a = 0; a < 64; a++) {
+  const rad = 1.2 + r * r * 0.22 + r * 1.5, az = (a + (r % 2) * 0.5) / 64 * TAU;
+  const col = hexMix("#1f2a1a", "#2a2238", r / 8);
+  N("land", "sky", 30 + r * 7, () => [add(rotH([cos(az) * rad, 0, sin(az) * rad]), [0, GROUND - 0.01, 0]), 1, col]);
+}
+// clouds: puffs drifting slowly, warm on the sun side
+for (let c = 0; c < 6; c++) {
+  const az0 = SUN_AZ + (c - 2.5) * 0.45, el = 0.18 + 0.12 * hash(c * 9), rad = 22;
+  for (let i = 0; i < 26; i++) {
+    const ox = (hash(c * 100 + i) - 0.5) * 3.2, oy = (hash(c * 50 + i) - 0.3) * 0.7, sz = 26 + 22 * hash(i * 3 + c);
+    const col = hexMix("#7a4c7e", "#ffc9a0", clamp(0.4 + oy + 0.3 * cos((c - 2.5) * 0.45), 0, 1));
+    N("cloud", "sky", sz, () => { const az = az0 + S.t * 0.004, base = skyDir(az, el), side = [-sin(az), 0, cos(az)];
+      return [add(rotH(add(mul(base, rad), add(mul(side, ox), [0, oy, 0]))), [0, GROUND, 0]), 1, col]; });
+  }
+}
+// birds over the sunset: V shapes, flapping, crossing slowly
+for (let b = 0; b < 6; b++) {
+  const ph = hash(b * 3) * TAU, off = [(b % 3) * 0.6, (b >> 1) * 0.25, 0];
+  for (let k = -2; k <= 2; k++) N("bird", "sky", k ? 5 : 6, () => {
+    const az = SUN_AZ - 0.6 + ((S.t * 0.012 + b * 0.05) % 1.2), base = add(mul(skyDir(az, 0.24), 12), off);
+    const flap = 0.12 * sin(S.t * 6 + ph);
+    return [add(rotH(add(base, [0, Math.abs(k) * flap, k * 0.11 * cos(az + PI / 2)])), [0, GROUND, 0]), 1, "#1c1220"];
+  }, k ? "triangle" : "circle");
+}
+
+/* ================= SCARF + DUST (rig accents) ================= */
+// a red scarf knotted at the base of the neck, two tails flapping in the wind of the ride
+const SCARF_FROM = nodes.length, KNOT = () => bodyLocal([0.4, 0.2, 0]);
+for (let j = 0; j < 14; j++) { const a = j / 14 * TAU;
+  N("scarfk", "scarf", 2.8, () => { const p = neckPath(0.1); return [add(p, [cos(a) * 0.1, 0.02, sin(a) * 0.1]), lambert([cos(a), 0.2, sin(a)])]; }); }
+for (const tail of [0, 1]) for (let s = 1; s <= 16; s++) for (let w = -1; w <= 1; w++) N("scarf", "scarf", 2.4, () => {
+  // tails lie over the back (just above the body shell), the wind lifts and flaps the ends
+  const u = s / 16, ph = S.t * 9 - s * 0.55 + tail * 1.3, lx = 0.34 - 0.78 * u;
+  const surf = BR[1] * sqrt(max(0, 1 - (lx / BR[0]) ** 2));
+  const lp = [lx, surf + 0.05 + 0.16 * u * u + 0.05 * sin(ph) * u, (tail ? -0.07 : 0.07) + w * 0.022 + 0.07 * sin(ph * 0.8) * u];
+  return [bodyLocal(lp), 0.45 + 0.35 * (0.5 + 0.5 * sin(ph + w))];
+}, s === 16 ? "triangle" : "circle");
+leanWrap(SCARF_FROM, nodes.length);
+// dust kicked up by the rear tyre, drifting back and fading into the road colour
+for (let k = 0; k < 36; k++) N("dust", "road", 1.8, () => {
+  const life = (S.t * 1.1 + k / 36) % 1, sd = hash(k * 31);
+  const p = [-1.05 - life * (0.9 + sd * 0.6), GROUND + 0.03 + life * (0.1 + 0.15 * sd), (sd - 0.5) * 0.25 + life * (hash(k) - 0.5) * 0.4];
+  return [p, 1, hexMix("#c9b08a", "#2a2b30", life)];
+});
+/* ================= PHASE 3: PROPS + CREATURES ================= */
+// bell on the near side of the bar, basket hanging in front of it with two fish peeking out
+const ACC_FROM = nodes.length;
+const BELL = [0.6, 1.06, 0.13];
+const bellShake = () => { const bt = S.t - EV.bell; return bt < 1.4 ? 0.03 * sin(bt * 55) * Math.exp(-bt * 2.5) : 0; };
+{
+  const ga = PI * (3 - sqrt(5)), M = 40;
+  for (let i = 0; i < M; i++) {
+    const y = 1 - (i + 0.5) / M * 2; if (y < -0.1) continue;
+    const r = sqrt(1 - y * y), th = i * ga, u = [cos(th) * r, y, sin(th) * r];
+    N("bell", "brass", 2.2, () => [add(BELL, [u[0] * 0.05 + bellShake(), u[1] * 0.045 + 0.005, u[2] * 0.05]), lambert(u)]);
+  }
+}
+// sound rings: three circles expanding out of the bell after each ring, fading into the dusk
+for (let r = 0; r < 3; r++) N("bellring", "brass", 2, () => {
+  const bt = S.t - EV.bell - r * 0.17; if (bt < 0 || bt > 0.9) return [[0, 0, 120], 0];
+  return [add(BELL, [0, 0.01, 0.02]), 1, hexMix("#ffe28a", "#3a2c4a", bt / 0.9), 3 + bt * 26];
+}, "ring");
+const BK = { x0: 0.8, x1: 1.12, y0: 0.64, y1: 0.9, z: 0.15 };
+for (let a = 0; a <= 8; a++) for (let b = 0; b <= 6; b++) {
+  const fx = BK.x0 + (BK.x1 - BK.x0) * a / 8, fy = BK.y0 + (BK.y1 - BK.y0) * b / 6, fz = -BK.z + 2 * BK.z * a / 8;
+  const weave = 0.6 + 0.25 * ((a + b) % 2);
+  for (const zs of [-1, 1]) N("basket", "wood", 2.2, () => [[fx, fy, zs * BK.z], weave * lambert([0, 0.2, zs])], "rect", 1.4);   // side walls
+  if (a <= 7) for (const xs of [0, 1]) N("basket", "wood", 2.2, () => [[xs ? BK.x1 : BK.x0, fy, fz], weave * lambert([xs ? 1 : -1, 0.2, 0])], "rect", 0.8);   // front/back
+}
+for (let a = 0; a <= 8; a++) for (let c = 0; c <= 6; c++) N("basket", "wood", 2.2, () => [[BK.x0 + (BK.x1 - BK.x0) * a / 8, BK.y0, -BK.z + 2 * BK.z * c / 6], 0.4], "rect");
+rod("strap", "leather", K([0.62, 1.0, 0.1]), K([BK.x0, BK.y1, 0.1]), 1.6, 0.03);
+rod("strap", "leather", K([0.62, 1.0, -0.1]), K([BK.x0, BK.y1, -0.1]), 1.6, 0.03);
+const fishShell = (prefix, center, dir, len, rad, extra = () => 0) => {
+  const ga = PI * (3 - sqrt(5)), M = 34;
+  for (let i = 0; i < M; i++) {
+    const y = 1 - (i + 0.5) / M * 2, r = sqrt(1 - y * y), th = i * ga, u = [cos(th) * r, y, sin(th) * r];
+    N(prefix, "fish", 1.7, () => { const c = center(), d = dir(), side = norm(cross(d, [0, 0, 1])), up = cross(side, d);
+      const taper = 1 - 0.45 * max(0, -u[0]);
+      return [add(c, add(mul(d, u[0] * len), add(mul(up, u[1] * rad * taper), [0, 0, u[2] * rad * 0.6 * taper]))), lambert(norm(add(mul(up, u[1]), [0, 0, u[2]])))]; });
+  }
+  for (let k = 0; k < 3; k++) N(prefix, "fish", 2.2, () => { const c = center(), d = dir(), s = sin(S.t * 14 + extra()) * 0.4;
+    return [add(c, add(mul(d, -len - 0.03 - 0.03 * k), [0, (k - 1) * 0.025, s * 0.03])), 0.6]; }, "triangle");
+  N(prefix, "eye", 1.1, () => { const c = center(), d = dir(); return [add(c, add(mul(d, len * 0.6), [0, 0.012, rad * 0.62])), 0]; });
+};
+fishShell("bfish", () => [0.93, 0.93, 0.05], () => norm([0.25, 1, 0.1]), 0.09, 0.035, () => 1);
+fishShell("bfish", () => [1.0, 0.91, -0.06], () => norm([-0.2, 1, -0.1]), 0.08, 0.032, () => 2);
+leanWrap(ACC_FROM, nodes.length);
+
+// the thrown fish: arcs from the basket up into the open bill; parked behind the camera when idle
+const FISH_T = 0.85;
+const fishPos = () => { const ft = S.t - EV.fish; if (ft < 0 || ft > FISH_T) return null;
+  const u = ft / FISH_T, a = [0.96, 0.95, 0], m = HP([0.45, -0.1, 0]), apex = [0.7 * a[0] + 0.3 * m[0], max(a[1], m[1]) + 0.9, 0.1];
+  return lerp(lerp(a, apex, u), lerp(apex, m, u), u); };
+fishShell("fish", () => fishPos() || [0, 0, 120], () => { const p = fishPos(); return p ? norm([cos(S.t * 9), sin(S.t * 9), 0.2]) : [1, 0, 0]; }, 0.1, 0.04);
+
+// butterfly: loops round the head, now and then lands on the tip of the bill
+const bflyCenter = () => {
+  const ph = S.t % 14, land = clamp(min((ph - 8.5) / 0.9, (12.5 - ph) / 0.9), 0, 1), sm = land * land * (3 - 2 * land);
+  const o = add(HEADC(), [0.15 + 0.6 * cos(S.t * 0.9), 0.32 + 0.18 * sin(S.t * 1.7), 0.55 * sin(S.t * 0.9)]);
+  return { p: lerp(o, add(TIP(), [-0.02, 0.06, 0]), sm), landed: sm };
+};
+for (const side of [-1, 1]) for (let k = 0; k < 5; k++) {
+  const r = [0.035, 0.06, 0.07, 0.045, 0.03][k], fwd = [0.03, 0.02, -0.005, -0.03, -0.045][k];
+  N("bfly", k === 2 ? "wingB" : "wingA", k === 2 ? 2.2 : 1.8, () => { const b = bflyCenter(), sp = b.landed > 0.5 ? 3 : 19;
+    const phi = 0.15 + 1.2 * Math.abs(sin(S.t * sp));
+    return [add(b.p, [fwd, sin(phi) * r, side * cos(phi) * r]), 0.75]; }, "diamond");
+}
+for (let k = 0; k < 3; k++) N("bfly", "eye", 1.2, () => [add(bflyCenter().p, [0.025 - k * 0.025, 0, 0]), 0]);
+
+// seagull fly-past every 23 s on the far side
+const gullT = () => (S.t + 7) % 23, GULL_DUR = 7;
+const gullPos = () => { const g = gullT(); if (g > GULL_DUR) return null; const u = g / GULL_DUR;
+  return [7 - 14 * u, 2.1 + 0.4 * sin(u * PI) + 0.06 * sin(S.t * 3), -3.6 + 1.2 * sin(u * PI)]; };
+{
+  const ga = PI * (3 - sqrt(5)), M = 30;
+  for (let i = 0; i < M; i++) {
+    const y = 1 - (i + 0.5) / M * 2, r = sqrt(1 - y * y), th = i * ga, u = [cos(th) * r, y, sin(th) * r];
+    N("gull", "plume", 2.6, () => { const p = gullPos(); return p ? [add(p, [-u[0] * 0.2, u[1] * 0.06, u[2] * 0.06]), lambert(u)] : [[0, 0, 120], 0]; });
+  }
+  for (const side of [-1, 1]) for (let k = 1; k <= 8; k++) N("gull", k > 6 ? "prim" : "plume", 2.0, () => {
+    const p = gullPos(); if (!p) return [[0, 0, 120], 0];
+    const flap = sin(S.t * 7), bend = k <= 3 ? flap * 0.5 : flap * 0.5 - 0.5 * flap;
+    return [add(p, [0.02 * k * 0.2, k * 0.06 * sin(bend * 0.8) + (k > 3 ? -0.05 * flap : 0), side * k * 0.07]), 0.8];
+  }, k > 6 ? "triangle" : "circle");
+  N("gull", "beak", 1.8, () => { const p = gullPos(); return p ? [add(p, [-0.24, 0, 0]), 0.9] : [[0, 0, 120], 0]; }, "triangle");
+}
+
+// fireflies drifting over the verges, blinking
+for (let k = 0; k < 44; k++) {
+  const side = k % 3 ? -1 : 1, d0 = side * (RW + 0.5 + hash(k * 5) * 2.2), h0 = 0.15 + hash(k * 9) * 0.7;
+  N("fly", "lamp", 1.5, () => { const X = wrapX(hash(k * 3) * GSPAN, GSPAN, GBACK);
+    const on = sin(S.t * (1.3 + hash(k)) * 2 + k * 2.1) > 0.55;
+    return [W(X + 0.2 * sin(S.t * 0.7 + k), d0 + 0.15 * sin(S.t * 0.9 + k * 1.3), h0 + 0.1 * sin(S.t * 1.1 + k)), 1, on ? "#e4ff7a" : "#34401f"]; });
+}
+const DECOR_END = nodes.length;
+
+/* ---------- cast shadow: every 4th rig node projected onto the road along the sun ---------- */
+for (let i = 0; i < RIG_END; i += 6) {
+  const src = fns[i];
+  N("shd", "shadow", 1.5, () => { const p = src()[0], k = (p[1] - GROUND - 0.004) / SUN[1]; return [[p[0] - SUN[0] * k, GROUND + 0.004, p[2] - SUN[2] * k], 0]; });
+}
+
+/* ================= MOUNT + LOOP ================= */
+document.getElementById("count").textContent = `${nodes.length} nodes`;
+step(0);
+const n = nodes.length, ids = nodes.map(x => x.id);
+const P = new Float64Array(n * 3), SH = new Int8Array(n), D = new Float64Array(n), C = new Array(n), Z = new Float64Array(n);
+const order = Array.from({ length: n }, (_, i) => i);
+const lastCol = new Array(n).fill(""), lastSize = new Float64Array(n).fill(-1), lastShape = new Array(n).fill("circle|");
+const pos = ids.map(id => ({ id, x: 0, y: 0, z: 0 }));
+let api = null, booted = false, paused = false, tOff = 0, pauseAt = 0, frames = 0, fpsT = performance.now(), gc = null;
+function mvRow() {   // row 2 of (cameraInverse * sceneWorld): view-space z of a world point
+  if (!gc) return null;
+  gc.object.updateMatrixWorld?.(); const o = gc.object.matrixWorld.elements, c = gc.camera.matrixWorldInverse.elements;
+  const r = k => c[2] * o[k] + c[6] * o[k + 1] + c[10] * o[k + 2] + c[14] * o[k + 3];
+  return [r(0), r(4), r(8), r(12)];
+}
+function evalAll() {
+  for (let i = 0; i < n; i++) {
+    const [p, sh, col, sz] = fns[i](); C[i] = col; Z[i] = sz === undefined ? sizes[i] : sz * SIZE_K;
+    P[i * 3] = p[0]; P[i * 3 + 1] = p[1]; P[i * 3 + 2] = p[2];
+    SH[i] = clamp(Math.round(sh * 5), 0, 5);
+  }
+  const m = mvRow();
+  if (m) {
+    for (let i = 0; i < n; i++) D[i] = m[0] * P[i * 3] + m[1] * P[i * 3 + 1] + m[2] * P[i * 3 + 2] + m[3] + layers[i] * 1e6;
+    order.sort((a, b) => D[a] - D[b]);   // most negative view-z = farthest = drawn first
+  }
+  const st = api.store, shapeBatch = {};
+  for (let k = 0; k < n; k++) {
+    const i = order[k], q = pos[k];
+    q.x = P[i * 3]; q.y = P[i * 3 + 1]; q.z = P[i * 3 + 2];
+    const col = C[i] || MAT[mats[i]][SH[i]];
+    if (col !== lastCol[k]) { st.setNodeColor(ids[k], col); lastCol[k] = col; }
+    if (Z[i] !== lastSize[k]) { st.setNodeSize(ids[k], Z[i]); lastSize[k] = Z[i]; }
+    if (shapeKey[i] !== lastShape[k]) { (shapeBatch[shapeKey[i]] = shapeBatch[shapeKey[i]] || []).push(ids[k]); lastShape[k] = shapeKey[i]; }
+  }
+  for (const [key, list] of Object.entries(shapeBatch)) { const [shape, asp] = key.split("|"); st.setNodeShape(list, shape, asp ? +asp : 1); }
+  api.layout._writePositionsNoUndo(pos);
+}
+let lastNow = performance.now();
+function frame(now) {
+  const dt = min(0.1, (now - lastNow) / 1000); lastNow = now;
+  if (!paused) { step((now - tOff) / 1000); life(dt); }
+  evalAll();   // re-sort even when paused, so orbiting stays correctly occluded
+  frames++;
+  if (now - fpsT > 1000) { document.getElementById("fps").textContent = `${Math.round(frames * 1000 / (now - fpsT))} fps`; frames = 0; fpsT = now; }
+  requestAnimationFrame(frame);
+}
+/* ---------- life: head aim, gape, hop, wave, fish (event driven) ---------- */
+function life(dt) {
+  const t = S.t, k = 1 - Math.exp(-dt * 6);
+  let ty, tp;
+  if (t - EV.move < 3) { ty = -0.45 + 0.6 * EV.mx; tp = -EV.my * 0.35; }
+  else { ty = -0.15 + 0.35 * sin(t * 0.37) + 0.12 * sin(t * 0.91); tp = 0.08 * sin(t * 0.53); }
+  if (t > EV.glance && t < EV.glance + 1.8) { ty = -0.95; tp = 0.06; }          // glance at the viewer...
+  if (t >= EV.glance + 1.8) EV.glance = t + 8 + 7 * Math.random();
+  if (Math.abs(t - EV.glance) < dt && Math.random() < 0.6) EV.wave = t;           // ...and sometimes wave
+  const ft = t - EV.fish;
+  if (ft >= 0 && ft < FISH_T + 0.3) { ty = -0.1; tp = 0.35; }                     // watch the fish come
+  S.yaw += (ty - S.yaw) * k; S.pitch += (tp - S.pitch) * k;
+  const sq = t - EV.squawk, sqG = sq >= 0 && sq < 0.8 ? 0.55 * sin(PI * sq / 0.8) * (0.8 + 0.2 * sin(sq * 60)) : 0;
+  const fG = ft >= 0.25 && ft < FISH_T + 0.25 ? 0.6 * sin(PI * (ft - 0.25) / FISH_T) : 0;
+  S.gape = max(sqG, fG);
+  S.fishBulge = ft > FISH_T && ft < FISH_T + 3 ? 0.18 * sin(PI * min(1, (ft - FISH_T) / 3)) : 0;
+  const ht = t - EV.hop; S.hop = ht >= 0 && ht < 0.6 ? 1.1 * 0.3 * (ht / 0.6) * (1 - ht / 0.6) * 4 / 1.1 : 0;
+  const wt = t - EV.wave; S.wave = wt >= 0 && wt < 2.2 ? clamp(min(wt / 0.35, (2.2 - wt) / 0.35), 0, 1) : 0;
+}
+/* ---------- sound: built on the fly with WebAudio, only after a user gesture ---------- */
+let AC = null;
+const audio = () => (AC = AC || new (window.AudioContext || window.webkitAudioContext)());
+function tone(freq, dur, type = "sine", gain = 0.15, slideTo) {
+  const a = audio(), o = a.createOscillator(), g = a.createGain(), t0 = a.currentTime;
+  o.type = type; o.frequency.setValueAtTime(freq, t0); if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(gain, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(a.destination); o.start(t0); o.stop(t0 + dur);
+}
+const sfx = {
+  bell: () => { tone(2350, 1.3, "sine", 0.12); tone(3520, 0.9, "sine", 0.06); setTimeout(() => { tone(2350, 1.1, "sine", 0.1); tone(3520, 0.7, "sine", 0.05); }, 170); },
+  squawk: () => { tone(420, 0.32, "sawtooth", 0.07, 260); setTimeout(() => tone(380, 0.25, "sawtooth", 0.06, 230), 140); },
+  hop: () => tone(180, 0.18, "triangle", 0.08, 90),
+  fish: () => tone(600, 0.5, "sine", 0.05, 1200),
+  gulp: () => tone(160, 0.25, "sine", 0.12, 70),
+};
+const act = {
+  hop: () => { if (S.t - EV.hop > 0.6) { EV.hop = S.t; sfx.hop(); } },
+  wave: () => { EV.wave = S.t; },
+  bell: () => { EV.bell = S.t; sfx.bell(); },
+  squawk: () => { EV.squawk = S.t; sfx.squawk(); },
+  fish: () => { if (S.t - EV.fish > FISH_T + 1) { EV.fish = S.t; sfx.fish(); setTimeout(sfx.gulp, FISH_T * 1000); } },
+};
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (e.code === "Space") { e.preventDefault(); act.hop(); }
+  else if (k === "w") act.wave(); else if (k === "b") act.bell(); else if (k === "f") act.fish();
+  else if (k === "p") { paused = !paused; if (paused) pauseAt = performance.now(); else tOff += performance.now() - pauseAt; }
+});
+addEventListener("pointermove", e => { EV.move = S.t; EV.mx = e.clientX / innerWidth * 2 - 1; EV.my = e.clientY / innerHeight * 2 - 1; });
+const idIndex = new Map(ids.map((id, k) => [id, k]));
+const PELICAN = new Set(["body", "wing", "prim", "tail", "neck", "head", "eye", "glint", "crest", "bill", "hook", "pouch", "thigh", "arm", "armp", "scarf", "scarfk"]);
+function onNodeClick(ev) {
+  const k = idIndex.get(ev.nodeId); if (k === undefined) return;
+  const kind = kinds[order[k]];
+  if (PELICAN.has(kind)) act.squawk();
+  else if (kind === "bell") act.bell();
+  else if (layers[order[k]] === 0 || kind === "basket" || kind === "bfish") act.fish();
+  api.selection?.clear?.();
+}
+
+const Q = new URLSearchParams(location.search);
+KinevizGL.mount(document.getElementById("g"), {
+  data: { nodes, edges }, onNodeClick, onBackgroundClick: () => {}, forceLayout: false, caption: false, minimap: false, theme: { background: 0x241a3a, isDark: true },
+  onReady: async ({ api: a }) => {
+    if (booted) { api = a; return; }   // onReady fires twice in 0.11.1
+    booted = true; api = a; window.api = a;
+    gc = api.camera.interaction?.graphControl || null;
+    api.style.setEdgeArrowVisible?.(false);
+    evalAll();
+    setTimeout(() => {
+      const rigIds = []; for (let k = 0; k < n; k++) if (order[k] < RIG_END) rigIds.push(ids[k]);
+      api.camera.flyToNodes(rigIds, { duration: 0 });
+      setTimeout(() => { const vs = api.camera.getViewState();
+        api.camera.setViewState({ ...vs, cameraZ: vs.cameraZ * +(Q.get("zoom") ?? 2.1), rotation: { x: +(Q.get("rx") ?? 0.2), y: +(Q.get("ry") ?? 0.38), z: 0 } }); }, 60);
+    }, 50);
+    requestAnimationFrame(frame);
+    window.DBG = () => ({ gc: !!gc, n });
+  },
+});
+</script>
+</body>
+</html>
